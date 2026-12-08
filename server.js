@@ -8,6 +8,7 @@ const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 const UPLOADS_DIR = path.join(PUBLIC_DIR, 'uploads');
 const DATA_DIR = path.join(ROOT_DIR, 'data');
 const PERSONA_PATH = path.join(DATA_DIR, 'persona.json');
+const LOGIN_HTML_PATH = path.join(PUBLIC_DIR, 'login.html');
 
 // Ensure required directories exist
 [PUBLIC_DIR, UPLOADS_DIR, DATA_DIR].forEach((dir) => {
@@ -38,19 +39,30 @@ loadEnvFile();
 
 const PORT = Number(process.env.PORT) || 3000;
 
-// 站点访问口令（未设置则站点完全开放，便于本地零配置体验）
-const ACCESS_PASSWORD = process.env.ACCESS_PASSWORD || '';
-const AUTH_COOKIE = 'dt_auth';
-const AUTH_TOKEN = ACCESS_PASSWORD
-  ? crypto.createHash('sha256').update(`${ACCESS_PASSWORD}|digital-twin-video`).digest('hex')
-  : '';
-const LOGIN_HTML_PATH = path.join(PUBLIC_DIR, 'login.html');
+// ==========================================
+// 存储模式：
+// - 配置 Upstash Redis → 多用户注册登录，数据按用户隔离并持久化
+// - 未配置 → 开放演示模式（本地文件存储，无鉴权，适合零配置体验）
+// ==========================================
+const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/$/, '');
+const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const MULTI_USER = Boolean(UPSTASH_URL && UPSTASH_TOKEN);
+const SESSION_COOKIE = 'dt_session';
+const SESSION_TTL_SECONDS = 30 * 24 * 3600;
 
-function isAuthed(req) {
-  if (!ACCESS_PASSWORD) return true;
-  const match = (req.headers.cookie || '').match(/(?:^|;\s*)dt_auth=([a-f0-9]{64})(?:;|$)/);
-  if (!match) return false;
-  return crypto.timingSafeEqual(Buffer.from(match[1]), Buffer.from(AUTH_TOKEN));
+async function kv(command, ...args) {
+  const res = await fetch(UPSTASH_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${UPSTASH_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify([command, ...args]),
+  });
+  if (!res.ok) throw new Error(`Upstash HTTP ${res.status}`);
+  const data = await res.json();
+  if (data.error) throw new Error(`Upstash: ${data.error}`);
+  return data.result;
 }
 
 const MIME_TYPES = {
@@ -101,22 +113,49 @@ function readJsonBody(req, maxBytes = 10 * 1024 * 1024) {
   });
 }
 
-function readPersona() {
-  if (!fs.existsSync(PERSONA_PATH)) {
-    return {
-      name: '我的数字分身',
-      role: '个人数字孪生体',
-      personality: '真诚、理性、自然口语化',
-      catchphrases: ['说实话', '这么讲吧'],
-      bio: '',
-      avatarUrl: '',
-      memories: [],
-    };
+// ===== 账号与会话（仅 MULTI_USER 模式）=====
+function hashPassword(password, salt) {
+  return crypto.scryptSync(password, salt, 32).toString('hex');
+}
+
+function parseSessionToken(req) {
+  const m = (req.headers.cookie || '').match(/(?:^|;\s*)dt_session=([a-f0-9]{64})(?:;|$)/);
+  return m ? m[1] : null;
+}
+
+async function currentUser(req) {
+  if (!MULTI_USER) return null;
+  const token = parseSessionToken(req);
+  if (!token) return null;
+  const user = await kv('GET', `sess:${token}`);
+  return user || null;
+}
+
+// ===== 人设存储（多用户按用户名隔离；开放模式写本地文件）=====
+const DEFAULT_PERSONA = {
+  name: '我的数字分身',
+  role: '个人数字孪生体',
+  personality: '真诚、理性、自然口语化',
+  catchphrases: ['说实话', '这么讲吧'],
+  bio: '',
+  avatarUrl: '',
+  memories: [],
+};
+
+async function readPersona(authUser) {
+  if (MULTI_USER) {
+    const raw = await kv('GET', `persona:${authUser}`);
+    return raw ? JSON.parse(raw) : structuredClone(DEFAULT_PERSONA);
   }
+  if (!fs.existsSync(PERSONA_PATH)) return structuredClone(DEFAULT_PERSONA);
   return JSON.parse(fs.readFileSync(PERSONA_PATH, 'utf-8'));
 }
 
-function writePersona(data) {
+async function writePersona(authUser, data) {
+  if (MULTI_USER) {
+    await kv('SET', `persona:${authUser}`, JSON.stringify(data));
+    return;
+  }
   fs.writeFileSync(PERSONA_PATH, JSON.stringify(data, null, 2), 'utf-8');
 }
 
@@ -203,26 +242,69 @@ const server = http.createServer(async (req, res) => {
   const pathname = urlObj.pathname;
 
   try {
-    // 0. 访问口令校验（ACCESS_PASSWORD 未设置时自动跳过）
-    if (ACCESS_PASSWORD) {
-      if (req.method === 'POST' && pathname === '/api/login') {
-        const { password } = await readJsonBody(req);
-        const ok =
-          typeof password === 'string' &&
-          password.length === ACCESS_PASSWORD.length &&
-          crypto.timingSafeEqual(Buffer.from(password), Buffer.from(ACCESS_PASSWORD));
-        if (!ok) return sendJson(res, 401, { error: '口令错误' });
+    // ==========================================
+    // 0. 多用户鉴权（MULTI_USER 模式）
+    // ==========================================
+    let authUser = null;
+    if (MULTI_USER) {
+      if (req.method === 'GET' && pathname === '/api/auth/me') {
+        authUser = await currentUser(req);
+        return sendJson(res, 200, { mode: 'multi-user', user: authUser });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/register') {
+        const { username, password } = await readJsonBody(req);
+        const name = typeof username === 'string' ? username.trim() : '';
+        if (!/^[a-zA-Z0-9_\u4e00-\u9fa5]{2,24}$/.test(name)) {
+          return sendJson(res, 400, { error: '用户名需为 2~24 位字母、数字、下划线或中文' });
+        }
+        if (typeof password !== 'string' || password.length < 6 || password.length > 64) {
+          return sendJson(res, 400, { error: '口令长度需为 6~64 位' });
+        }
+        if (await kv('EXISTS', `user:${name}`)) {
+          return sendJson(res, 409, { error: '该用户名已被注册' });
+        }
+        const salt = crypto.randomBytes(16).toString('hex');
+        await kv('SET', `user:${name}`, JSON.stringify({ salt, hash: hashPassword(password, salt) }));
+        const token = crypto.randomBytes(32).toString('hex');
+        await kv('SET', `sess:${token}`, name, 'EX', SESSION_TTL_SECONDS);
         res.setHeader(
           'Set-Cookie',
-          `${AUTH_COOKIE}=${AUTH_TOKEN}; HttpOnly; Path=/; SameSite=Lax; Max-Age=2592000`
+          `${SESSION_COOKIE}=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${SESSION_TTL_SECONDS}`
         );
+        return sendJson(res, 200, { ok: true, user: name });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/login') {
+        const { username, password } = await readJsonBody(req);
+        const name = typeof username === 'string' ? username.trim() : '';
+        const raw = name ? await kv('GET', `user:${name}`) : null;
+        const record = raw ? JSON.parse(raw) : null;
+        const ok =
+          record &&
+          /^[a-f0-9]{64}$/.test(record.hash) &&
+          typeof password === 'string' &&
+          crypto.timingSafeEqual(Buffer.from(record.hash), Buffer.from(hashPassword(password, record.salt)));
+        if (!ok) return sendJson(res, 401, { error: '用户名或口令错误' });
+        const token = crypto.randomBytes(32).toString('hex');
+        await kv('SET', `sess:${token}`, name, 'EX', SESSION_TTL_SECONDS);
+        res.setHeader(
+          'Set-Cookie',
+          `${SESSION_COOKIE}=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${SESSION_TTL_SECONDS}`
+        );
+        return sendJson(res, 200, { ok: true, user: name });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/logout') {
+        const token = parseSessionToken(req);
+        if (token) await kv('DEL', `sess:${token}`);
+        res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0`);
         return sendJson(res, 200, { ok: true });
       }
 
-      const authed = isAuthed(req);
-
+      // 登录/注册页
       if (req.method === 'GET' && pathname === '/login') {
-        if (authed) {
+        if (await currentUser(req)) {
           res.writeHead(302, { Location: '/' });
           return res.end();
         }
@@ -231,11 +313,12 @@ const server = http.createServer(async (req, res) => {
         return res.end(loginHtml);
       }
 
-      // Render 健康检查（/api/config）放行，避免容器被误判为不健康
+      // 访问门禁：Render 健康检查（/api/config）放行，避免容器被误判为不健康
+      authUser = await currentUser(req);
       const isHealthCheck = req.method === 'GET' && pathname === '/api/config';
-      if (!authed && !isHealthCheck) {
+      if (!authUser && !isHealthCheck) {
         if (pathname.startsWith('/api/')) {
-          return sendJson(res, 401, { error: '未授权，请先输入访问口令' });
+          return sendJson(res, 401, { error: '未登录，请先注册或登录' });
         }
         res.writeHead(302, { Location: '/login' });
         return res.end();
@@ -249,13 +332,13 @@ const server = http.createServer(async (req, res) => {
 
     // 2. API: Get Persona
     if (req.method === 'GET' && pathname === '/api/persona') {
-      return sendJson(res, 200, readPersona());
+      return sendJson(res, 200, await readPersona(authUser));
     }
 
     // 3. API: Update Persona
     if (req.method === 'POST' && pathname === '/api/persona') {
       const body = await readJsonBody(req);
-      const current = readPersona();
+      const current = await readPersona(authUser);
       const updated = {
         ...current,
         name: typeof body.name === 'string' ? body.name.trim() : current.name,
@@ -265,7 +348,7 @@ const server = http.createServer(async (req, res) => {
         catchphrases: Array.isArray(body.catchphrases) ? body.catchphrases : current.catchphrases,
         memories: Array.isArray(body.memories) ? body.memories : current.memories,
       };
-      writePersona(updated);
+      await writePersona(authUser, updated);
       return sendJson(res, 200, updated);
     }
 
@@ -275,6 +358,23 @@ const server = http.createServer(async (req, res) => {
       if (!imageData || typeof imageData !== 'string') {
         return sendJson(res, 400, { error: 'Missing imageData' });
       }
+
+      if (MULTI_USER) {
+        // 云端模式：头像以 dataURL 存入 KV（客户端已压缩，限制 900KB 以内）
+        if (!/^data:image\/(png|jpeg|jpg|webp);base64,/.test(imageData)) {
+          return sendJson(res, 400, { error: 'Unsupported image format. Use PNG, JPG, or WEBP.' });
+        }
+        if (imageData.length > 900 * 1024) {
+          return sendJson(res, 400, { error: '图片过大（>600KB），请换一张更小的照片' });
+        }
+        await kv('SET', `avatar:${authUser}`, imageData);
+        const avatarUrl = `/api/avatar-image?t=${Date.now()}`;
+        const persona = await readPersona(authUser);
+        persona.avatarUrl = avatarUrl;
+        await writePersona(authUser, persona);
+        return sendJson(res, 200, { avatarUrl });
+      }
+
       const match = imageData.match(/^data:image\/(png|jpeg|jpg|webp);base64,(.+)$/);
       if (!match) {
         return sendJson(res, 400, { error: 'Unsupported image format. Use PNG, JPG, or WEBP.' });
@@ -285,21 +385,33 @@ const server = http.createServer(async (req, res) => {
       fs.writeFileSync(filePath, Buffer.from(match[2], 'base64'));
 
       const avatarUrl = `/uploads/${filename}?t=${Date.now()}`;
-      const persona = readPersona();
+      const persona = await readPersona(authUser);
       persona.avatarUrl = avatarUrl;
-      writePersona(persona);
+      await writePersona(authUser, persona);
 
       return sendJson(res, 200, { avatarUrl });
     }
 
-    // 5. API: Chat with Digital Twin Brain
+    // 5. API: 当前用户头像（云端模式从 KV 读取）
+    if (req.method === 'GET' && pathname === '/api/avatar-image') {
+      if (!MULTI_USER) return sendJson(res, 404, { error: 'Not Found' });
+      const dataUrl = await kv('GET', `avatar:${authUser}`);
+      if (!dataUrl) return sendJson(res, 404, { error: 'Not Found' });
+      const match = dataUrl.match(/^data:(image\/[a-zA-Z+]+);base64,(.+)$/);
+      if (!match) return sendJson(res, 500, { error: 'Invalid image' });
+      const buf = Buffer.from(match[2], 'base64');
+      res.writeHead(200, { 'Content-Type': match[1], 'Content-Length': buf.length });
+      return res.end(buf);
+    }
+
+    // 6. API: Chat with Digital Twin Brain
     if (req.method === 'POST' && pathname === '/api/chat') {
       const { message, history = [] } = await readJsonBody(req);
       if (!message || typeof message !== 'string') {
         return sendJson(res, 400, { error: 'Missing message' });
       }
 
-      const persona = readPersona();
+      const persona = await readPersona(authUser);
       const relevantMemories = retrieveMemories(message, persona.memories);
       const systemPrompt = buildSystemPrompt(persona, relevantMemories);
 
@@ -335,7 +447,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { reply, mode: 'cloud-llm', model, usedMemories: relevantMemories });
     }
 
-    // 6. API: Cloned Voice TTS
+    // 7. API: Cloned Voice TTS
     if (req.method === 'POST' && pathname === '/api/tts') {
       const { text } = await readJsonBody(req);
       if (!text || typeof text !== 'string') {
@@ -394,7 +506,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { mode: 'browser-tts' });
     }
 
-    // 7. API: Real-time Video Avatar Session Adapter (HeyGen / Simli)
+    // 8. API: Real-time Video Avatar Session Adapter (HeyGen / Simli)
     if (req.method === 'POST' && pathname === '/api/avatar/session') {
       if (process.env.HEYGEN_API_KEY && process.env.HEYGEN_AVATAR_ID) {
         const hgRes = await fetch('https://api.heygen.com/v1/streaming.create_token', {
@@ -418,7 +530,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { provider: 'canvas-avatar' });
     }
 
-    // 8. Static file serving
+    // 9. Static file serving
     let safePath = pathname === '/' ? '/index.html' : pathname;
     const fullPath = path.normalize(path.join(PUBLIC_DIR, safePath));
     if (!fullPath.startsWith(PUBLIC_DIR)) {
@@ -442,5 +554,10 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`\n🚀 数字分身视频对话工作台已启动: http://localhost:${PORT}`);
-  console.log(`📊 当前能力状态:`, getCapabilities());
+  console.log(
+    MULTI_USER
+      ? '🔐 多用户注册登录模式（Upstash Redis 持久存储，数据按用户隔离）'
+      : '📖 开放演示模式（未配置 Upstash，无鉴权；接入注册功能请配置 UPSTASH_REDIS_REST_URL/TOKEN）'
+  );
+  console.log('📊 当前能力状态:', getCapabilities());
 });

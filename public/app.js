@@ -34,6 +34,8 @@ const micBtn = document.getElementById('micBtn');
 const camBtn = document.getElementById('camBtn');
 const pipContainer = document.getElementById('pipContainer');
 const userVideo = document.getElementById('userVideo');
+const userChip = document.getElementById('userChip');
+const userChipName = document.getElementById('userChipName');
 
 // Init
 async function init() {
@@ -41,9 +43,31 @@ async function init() {
   setupPersonaForm();
   setupAssetStudio();
   setupSpeechRecognition();
-  await Promise.all([loadCapabilities(), loadPersona()]);
+  await Promise.all([loadCapabilities(), loadPersona(), loadAuthInfo()]);
   requestAnimationFrame(renderAvatarLoop);
 }
+
+// 多用户模式：显示当前账号并支持退出（开放模式下接口不存在，静默忽略）
+async function loadAuthInfo() {
+  try {
+    const res = await fetch('/api/auth/me');
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.user) {
+      userChipName.textContent = data.user;
+      userChip.hidden = false;
+    }
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+userChip.addEventListener('click', async () => {
+  try {
+    await fetch('/api/auth/logout', { method: 'POST' });
+  } catch (_) { /* ignore */ }
+  location.replace('/login');
+});
 
 async function loadCapabilities() {
   try {
@@ -514,26 +538,62 @@ function setupAssetStudio() {
   fileInput.addEventListener('change', () => {
     const file = fileInput.files[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async () => {
-      uploadStatus.textContent = '上传中...';
-      try {
-        const res = await fetch('/api/upload-avatar', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ imageData: reader.result }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error);
-        state.persona.avatarUrl = data.avatarUrl;
-        syncPersonaUI();
-        uploadStatus.textContent = '上传成功！已应用到左侧分身';
-      } catch (err) {
-        uploadStatus.textContent = '上传失败：' + err.message;
-      }
-    };
-    reader.readAsDataURL(file);
+    uploadStatus.textContent = '处理图片中...';
+    compressImage(file)
+      .then((dataUrl) => uploadAvatar(dataUrl))
+      .catch(() => {
+        // 压缩失败时退回原图上传
+        readAsDataURL(file).then((dataUrl) => uploadAvatar(dataUrl));
+      });
   });
+
+  function readAsDataURL(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+  }
+
+  // 客户端压缩：最长边 640px、JPEG 85%，避免超出云端存储限制并加快上传
+  function compressImage(file) {
+    return readAsDataURL(file).then(
+      (dataUrl) =>
+        new Promise((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => {
+            const maxSide = 640;
+            const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(img.width * scale));
+            canvas.height = Math.max(1, Math.round(img.height * scale));
+            canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+            resolve(canvas.toDataURL('image/jpeg', 0.85));
+          };
+          img.onerror = reject;
+          img.src = dataUrl;
+        })
+    );
+  }
+
+  async function uploadAvatar(imageData) {
+    uploadStatus.textContent = '上传中...';
+    try {
+      const res = await fetch('/api/upload-avatar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ imageData }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      state.persona.avatarUrl = data.avatarUrl;
+      syncPersonaUI();
+      uploadStatus.textContent = '上传成功！已应用到左侧分身';
+    } catch (err) {
+      uploadStatus.textContent = '上传失败：' + err.message;
+    }
+  }
 
   // Voice Recorder
   const recordBtn = document.getElementById('recordBtn');
