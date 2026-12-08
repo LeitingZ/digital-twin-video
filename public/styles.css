@@ -200,6 +200,21 @@ body {
   border-radius: 4px;
 }
 
+.author-credit {
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  font-size: 12px;
+  color: var(--muted);
+  background: rgba(11, 15, 23, 0.55);
+  backdrop-filter: blur(6px);
+  border: 1px solid var(--border);
+  padding: 3px 10px;
+  border-radius: 999px;
+  pointer-events: none;
+  user-select: none;
+}
+
 /* 底部控制栏 */
 .call-controls {
   display: flex;
