@@ -1,0 +1,14 @@
+{
+  "name": "digital-twin-video",
+  "version": "1.0.0",
+  "description": "个人数字分身视频对话原型 - 支持本地零配置体验与云端 LLM/声音克隆/实时数字人 API 接入",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "deploy": "npx wrangler deploy"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

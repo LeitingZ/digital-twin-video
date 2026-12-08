@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>数字分身视频对话工作台 | Digital Twin Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 左侧：视频通话主舞台 -->
+    <main class="stage-area">
+      <header class="stage-header">
+        <div class="twin-identity">
+          <span class="live-dot" id="liveDot"></span>
+          <h1 id="headerTwinName">我的数字分身</h1>
+          <span class="role-tag" id="headerTwinRole">个人数字孪生体</span>
+        </div>
+        <div class="capability-badges" id="capabilityBadges">
+          <span class="badge">加载能力状态中...</span>
+        </div>
+      </header>
+
+      <div class="video-viewport">
+        <canvas id="avatarCanvas" width="960" height="600"></canvas>
+
+        <!-- 状态提示 -->
+        <div class="speaking-pill" id="speakingPill" hidden>
+          <span class="wave-bars"><i></i><i></i><i></i><i></i></span>
+          <span id="speakingStateText">正在思考...</span>
+        </div>
+
+        <!-- 实时字幕 -->
+        <div class="subtitle-overlay" id="subtitleOverlay" hidden></div>
+
+        <!-- 本人摄像头画中画 (PiP) -->
+        <div class="pip-container" id="pipContainer" hidden>
+          <video id="userVideo" autoplay playsinline muted></video>
+          <span class="pip-label">我（本体）</span>
+        </div>
+      </div>
+
+      <!-- 底部通话控制栏 -->
+      <footer class="call-controls">
+        <div class="control-buttons">
+          <button id="micBtn" class="ctrl-btn" title="语音输入 (Web Speech API)">
+            <span class="icon">🎙️</span>
+            <span class="label">语音说话</span>
+          </button>
+          <button id="camBtn" class="ctrl-btn" title="开启/关闭我的摄像头画中画">
+            <span class="icon">📹</span>
+            <span class="label">我的画面</span>
+          </button>
+          <button id="stopSpeakBtn" class="ctrl-btn danger" title="打断数字分身说话" hidden>
+            <span class="icon">⏹️</span>
+            <span class="label">打断</span>
+          </button>
+        </div>
+
+        <form id="chatForm" class="text-input-bar">
+          <input
+            type="text"
+            id="chatInput"
+            placeholder="输入你想对自己说的话，或点击左侧「语音说话」..."
+            autocomplete="off"
+          />
+          <button type="submit" class="send-btn">发送</button>
+        </form>
+      </footer>
+    </main>
+
+    <!-- 右侧：工作台面板 -->
+    <aside class="sidebar">
+      <nav class="tabs">
+        <button class="tab-btn active" data-tab="transcript">对话记录</button>
+        <button class="tab-btn" data-tab="persona">人设与记忆</button>
+        <button class="tab-btn" data-tab="assets">素材采集</button>
+      </nav>
+
+      <!-- Tab 1: 对话记录 -->
+      <section class="tab-panel active" id="tab-transcript">
+        <div class="chat-log" id="chatLog">
+          <div class="msg system">
+            <p>欢迎来到数字分身视频通话工作台！你可以先在右侧「素材采集」上传正面照片、录制声音样本，或者直接输入文字/开启麦克风开始对话。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: 人设与记忆 -->
+      <section class="tab-panel" id="tab-persona">
+        <form id="personaForm" class="form-stack">
+          <div class="field">
+            <label>分身名称</label>
+            <input type="text" id="pName" placeholder="例如：小明的数字分身" />
+          </div>
+          <div class="field">
+            <label>角色定位</label>
+            <input type="text" id="pRole" placeholder="例如：产品经理 / 全栈开发者" />
+          </div>
+          <div class="field">
+            <label>性格与说话风格</label>
+            <textarea id="pPersonality" rows="3" placeholder="描述你的性格、语气、是否爱开玩笑..."></textarea>
+          </div>
+          <div class="field">
+            <label>常用口头禅（用逗号分隔）</label>
+            <input type="text" id="pCatchphrases" placeholder="说实话, 这么讲吧, 绝了" />
+          </div>
+          <div class="field">
+            <label>个人简介</label>
+            <textarea id="pBio" rows="2" placeholder="一句话介绍你的背景和日常..."></textarea>
+          </div>
+
+          <div class="memory-section">
+            <div class="memory-header">
+              <label>个人记忆库 (RAG 语料)</label>
+              <button type="button" id="addMemoryBtn" class="mini-btn">+ 添加记忆</button>
+            </div>
+            <div id="memoryList" class="memory-list"></div>
+          </div>
+
+          <button type="submit" class="primary-btn">保存人设与记忆</button>
+          <span class="save-toast" id="personaToast" hidden>已保存到 data/persona.json</span>
+        </form>
+      </section>
+
+      <!-- Tab 3: 素材采集 -->
+      <section class="tab-panel" id="tab-assets">
+        <div class="asset-card">
+          <h3>1. 形象采集（正面照片）</h3>
+          <p class="hint">建议：正面免冠、光线均匀、嘴巴微闭、直视镜头。</p>
+          <div class="avatar-upload-row">
+            <div class="avatar-preview-box" id="avatarPreviewBox">
+              <span>未上传</span>
+            </div>
+            <div class="upload-actions">
+              <input type="file" id="avatarFileInput" accept="image/png,image/jpeg,image/webp" hidden />
+              <button type="button" id="uploadAvatarBtn" class="secondary-btn">选择并上传照片</button>
+              <span class="hint" id="avatarUploadStatus"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="asset-card">
+          <h3>2. 声音样本录制（15~30秒干声）</h3>
+          <p class="hint">用平时聊天的自然语气朗读一段话，录好后可下载用于 Fish Audio / ElevenLabs 克隆。</p>
+          <div class="recorder-box">
+            <div class="recorder-controls">
+              <button type="button" id="recordBtn" class="secondary-btn">🎙️ 开始录音</button>
+              <span class="rec-timer" id="recTimer">00:00</span>
+            </div>
+            <audio id="recAudio" controls hidden></audio>
+            <a id="downloadRecLink" class="download-link" hidden download="my-voice-sample.webm">⬇️ 下载声音样本</a>
+          </div>
+        </div>
+
+        <div class="asset-card">
+          <h3>3. 克隆进度清单</h3>
+          <ul class="checklist" id="assetChecklist">
+            <li><input type="checkbox" id="chkPhoto" /> <label for="chkPhoto">正面闭嘴高清照片（或 2 分钟出镜视频）</label></li>
+            <li><input type="checkbox" id="chkVoice" /> <label for="chkVoice">15秒~3分钟无背景噪音干声</label></li>
+            <li><input type="checkbox" id="chkPersona" /> <label for="chkPersona">个人性格、口头禅与记忆语料</label></li>
+            <li><input type="checkbox" id="chkApi" /> <label for="chkApi">在 .env 中配置云端 LLM / TTS / 视频流 Key</label></li>
+          </ul>
+        </div>
+      </section>
+    </aside>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
