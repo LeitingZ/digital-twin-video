@@ -1,6 +1,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const ROOT_DIR = __dirname;
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
@@ -36,6 +37,21 @@ function loadEnvFile() {
 loadEnvFile();
 
 const PORT = Number(process.env.PORT) || 3000;
+
+// 站点访问口令（未设置则站点完全开放，便于本地零配置体验）
+const ACCESS_PASSWORD = process.env.ACCESS_PASSWORD || '';
+const AUTH_COOKIE = 'dt_auth';
+const AUTH_TOKEN = ACCESS_PASSWORD
+  ? crypto.createHash('sha256').update(`${ACCESS_PASSWORD}|digital-twin-video`).digest('hex')
+  : '';
+const LOGIN_HTML_PATH = path.join(PUBLIC_DIR, 'login.html');
+
+function isAuthed(req) {
+  if (!ACCESS_PASSWORD) return true;
+  const match = (req.headers.cookie || '').match(/(?:^|;\s*)dt_auth=([a-f0-9]{64})(?:;|$)/);
+  if (!match) return false;
+  return crypto.timingSafeEqual(Buffer.from(match[1]), Buffer.from(AUTH_TOKEN));
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -187,6 +203,45 @@ const server = http.createServer(async (req, res) => {
   const pathname = urlObj.pathname;
 
   try {
+    // 0. 访问口令校验（ACCESS_PASSWORD 未设置时自动跳过）
+    if (ACCESS_PASSWORD) {
+      if (req.method === 'POST' && pathname === '/api/login') {
+        const { password } = await readJsonBody(req);
+        const ok =
+          typeof password === 'string' &&
+          password.length === ACCESS_PASSWORD.length &&
+          crypto.timingSafeEqual(Buffer.from(password), Buffer.from(ACCESS_PASSWORD));
+        if (!ok) return sendJson(res, 401, { error: '口令错误' });
+        res.setHeader(
+          'Set-Cookie',
+          `${AUTH_COOKIE}=${AUTH_TOKEN}; HttpOnly; Path=/; SameSite=Lax; Max-Age=2592000`
+        );
+        return sendJson(res, 200, { ok: true });
+      }
+
+      const authed = isAuthed(req);
+
+      if (req.method === 'GET' && pathname === '/login') {
+        if (authed) {
+          res.writeHead(302, { Location: '/' });
+          return res.end();
+        }
+        const loginHtml = fs.readFileSync(LOGIN_HTML_PATH);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(loginHtml);
+      }
+
+      // Render 健康检查（/api/config）放行，避免容器被误判为不健康
+      const isHealthCheck = req.method === 'GET' && pathname === '/api/config';
+      if (!authed && !isHealthCheck) {
+        if (pathname.startsWith('/api/')) {
+          return sendJson(res, 401, { error: '未授权，请先输入访问口令' });
+        }
+        res.writeHead(302, { Location: '/login' });
+        return res.end();
+      }
+    }
+
     // 1. API: Capabilities status
     if (req.method === 'GET' && pathname === '/api/config') {
       return sendJson(res, 200, getCapabilities());
